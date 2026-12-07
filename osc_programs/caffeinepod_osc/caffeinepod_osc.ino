@@ -13,10 +13,12 @@
  *  - 
  */
 #include <Wire.h>
-#include <MPU6050_light.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <ArduinoOSCWiFi.h>
+#include <Adafruit_Sensor_Calibration.h>
+#include <Adafruit_AHRS.h>
+#include <Adafruit_VL53L1X.h>
 
 // ---- Rounding helper (2 decimals, preserves -1 sentinel) ----
 static inline float round2f_keep(float v) {
@@ -28,133 +30,27 @@ static inline float round2f_keep(float v) {
 }
 // ---- end rounding helper ----
 
-
-// ===== HC-SR04: Non-blocking interrupt-based timing (self-contained) =====
-#ifndef HCSR04_ISR_BLOCK
-#define HCSR04_ISR_BLOCK
-
-// Tunables
-static const uint32_t HCSR04_PING_INTERVAL_MS = 75;     // safe cadence for HC-SR04
-static const uint32_t HCSR04_ECHO_TIMEOUT_US  = 30000;  // cap wait (~5 m RTD)
-
-// Private copies of your pins (set at runtime in setupHCSR04)
-static int _hcsr04_trig_pin = -1;
-static int _hcsr04_echo_pin = -1;
-
-// Shared ISR state
-volatile uint32_t _hcsr04_rise_us = 0;
-volatile uint32_t _hcsr04_fall_us = 0;
-volatile bool     _hcsr04_pulse_done = false;
-
-// Main-loop state
-static bool     _hcsr04_ping_inflight = false;
-static uint32_t _hcsr04_ping_start_us = 0;
-static uint32_t _hcsr04_last_ping_ms  = 0;
-
-// Latest computed distance (cm), -1.0 on timeout/no-echo
-static volatile float _hcsr04_last_cm = -1.0f;
-
-// ISR: timestamps rising and falling edges on the echo pin
-#if defined(ESP32)
-void IRAM_ATTR _hcsr04_echo_isr() {
-#else
-void _hcsr04_echo_isr() {
-#endif
-  // NOTE: reading the pin here is unnecessary; we get edge via CHANGE
-  uint32_t t = micros();
-  if (digitalRead(_hcsr04_echo_pin)) {
-    _hcsr04_rise_us = t;
-    _hcsr04_pulse_done = false;
-  } else {
-    _hcsr04_fall_us = t;
-    _hcsr04_pulse_done = true;
-  }
-}
-
-// Trigger a 10 µs pulse on the configured TRIG pin
-static inline void _hcsr04_trigger_ping() {
-  digitalWrite(_hcsr04_trig_pin, LOW);
-  delayMicroseconds(2);
-  digitalWrite(_hcsr04_trig_pin, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(_hcsr04_trig_pin, LOW);
-}
-
-// Call this once from your setup(), passing your existing pin variables
-static inline void setupHCSR04(int trig, int echo) {
-  _hcsr04_trig_pin = trig;
-  _hcsr04_echo_pin = echo;
-
-  pinMode(_hcsr04_trig_pin, OUTPUT);
-  pinMode(_hcsr04_echo_pin, INPUT);
-  digitalWrite(_hcsr04_trig_pin, LOW);
-
-  attachInterrupt(digitalPinToInterrupt(_hcsr04_echo_pin), _hcsr04_echo_isr, CHANGE);
-}
-
-// Call this each loop iteration (fast, non-blocking)
-static inline void serviceHCSR04() {
-  const uint32_t now_ms = millis();
-  const uint32_t now_us = micros();
-
-  // Start a new ping if due and none in flight
-  if (!_hcsr04_ping_inflight && (now_ms - _hcsr04_last_ping_ms >= HCSR04_PING_INTERVAL_MS)) {
-    _hcsr04_pulse_done = false;
-    _hcsr04_rise_us = 0;
-    _hcsr04_fall_us = 0;
-
-    _hcsr04_trigger_ping();
-    _hcsr04_ping_start_us = now_us;
-    _hcsr04_last_ping_ms = now_ms;
-    _hcsr04_ping_inflight = true;
-  }
-
-  if (_hcsr04_ping_inflight) {
-    if (_hcsr04_pulse_done) {
-      uint32_t rise, fall;
-      noInterrupts();
-      rise = _hcsr04_rise_us;
-      fall = _hcsr04_fall_us;
-      interrupts();
-
-      if (fall >= rise) {
-        const unsigned long dur = fall - rise; // µs
-        _hcsr04_last_cm = (dur == 0) ? -1.0f : (dur / 58.0f);
-      } else {
-        _hcsr04_last_cm = -1.0f;
-      }
-      _hcsr04_ping_inflight = false;
-    } else if ((uint32_t)(now_us - _hcsr04_ping_start_us) > HCSR04_ECHO_TIMEOUT_US) {
-      _hcsr04_last_cm = -1.0f;  // timeout/no-echo
-      _hcsr04_ping_inflight = false;
-    }
-  }
-}
-
-// Thread-safe accessor for the latest distance (cm). Returns -1.0 if invalid.
-static inline float hcsr04_get_latest_cm() {
-  noInterrupts();
-  float v = _hcsr04_last_cm;
-  interrupts();
-  return v;
-}
-
-#endif // HCSR04_ISR_BLOCK
-// ===== END HC-SR04 interrupt block =====
-
-
 // -- VARIABLES --
-MPU6050 mpu(Wire);
 WiFiUDP udp;
 float s_range;
 const int light_pin = 15;
 const int sound_pin = 18;
+Adafruit_Sensor *accelerometer, *gyroscope, *magnetometer;
+Adafruit_Madgwick filter;
+Adafruit_VL53L1X vl53 = Adafruit_VL53L1X(-1,-1);
+
+#include "LSM6DS_LIS3MDL.h"
+
+#if defined(ADAFRUIT_SENSOR_CALIBRATION_USE_EEPROM)
+  Adafruit_Sensor_Calibration_EEPROM cal;
+#else
+  Adafruit_Sensor_Calibration_SDFat cal;
+#endif
+
+#define FILTER_UPDATE_RATE_HZ 100
+#define PRINT_EVERY_N_UPDATES 10
 
 // -- PIN DECLARATIONS --
-
-// -- HC-SR04 --
-const int echo_pin = 6;
-const int trig_pin = 7;
 
 // -- MILLIS VARIABLES --
 unsigned long prevTime = 0;
@@ -166,14 +62,13 @@ const long del = 10;  // every 10 milliseconds, send values
 // -- [EDIT 1] Edit the podname variable and be sure that name appears in the broker.py document in the list of pods. If necessary, add it there.
 const char* pod_name = "/pod1";
 
-
 // WiFi network name and password. For a network that does not require a password, leave an empty string.
-const char* networkName = "OMINET2G";  // ESP32 Devkits cannot connect to 5G wireless... must use 2 GHz
-const char* networkPswd = "YalOmi$123!";
+const char* networkName = "ATTkDcaBDX";  // ESP32 Devkits cannot connect to 5G wireless... must use 2 GHz
+const char* networkPswd = "tti+c7mitcdt";
 
 
 // -- [EDIT 2] IP address to send UDP data to: either use the ip address of the server or a network broadcast address
-const char* udpAddress = "192.168.1.2";  // double check the IP address of the machine running the Python broker
+const char* udpAddress = "192.168.1.67";  // double check the IP address of the machine running the Python broker
 const int udpPort = 5001;               // double check the port too :)
 
 // -- END SETUP --
@@ -182,38 +77,57 @@ const int udpPort = 5001;               // double check the port too :)
 boolean connected = false;
 
 void setup() {
-   // Initialize HC-SR04 using your already-defined pins
-  setupHCSR04(trig_pin, echo_pin);
-
   // Initialize the Wire object and set the input pins - adjust if changing pinout on the ESP32
-  Wire.setPins(4, 5);
+  Wire.setPins(5, 4);
   Wire.begin();
 
-  // Initialize the MPU
-  mpu_init();
+  // Initialize the IMU
+  if (!cal.begin()) {
+    Serial.println("Failed to initialize calibration helper");
+  } else if (! cal.loadCalibration()) {
+    Serial.println("No calibration loaded/found");
+  }
+
+  if (!init_sensors()) {
+    Serial.println("Failed to find sensors");
+    while (1) delay(10);
+  }
+  
+  accelerometer->printSensorDetails();
+  gyroscope->printSensorDetails();
+  magnetometer->printSensorDetails();
+
+  setup_sensors();
+  filter.begin(FILTER_UPDATE_RATE_HZ);
+
+  // Initialize the distance sensor
+  if (! vl53.begin(0x29, &Wire, true)) {
+    Serial.print(F("Error on init of VL sensor: "));
+    Serial.println(vl53.vl_status);
+    while (1)       delay(10);
+  }
+  Serial.println(F("VL53L1X sensor OK!"));
+
+  Serial.print(F("Sensor ID: 0x"));
+  Serial.println(vl53.sensorID(), HEX);
+
+  if (! vl53.startRanging()) {
+    Serial.print(F("Couldn't start ranging: "));
+    Serial.println(vl53.vl_status);
+    while (1)       delay(10);
+  }
+  Serial.println(F("Ranging started"));
+
+  // Valid timing budgets: 15, 20, 33, 50, 100, 200 and 500ms!
+  vl53.setTimingBudget(50);
+  Serial.print(F("Timing budget (ms): "));
+  Serial.println(vl53.getTimingBudget());
 
   // Initilize hardware serial:
   Serial.begin(115200);
 
   //Connect to the WiFi network
   connectToWiFi(networkName, networkPswd);
-
-  // HC-SR04 Setup
-  pinMode(trig_pin, OUTPUT);  // sets the digital pin 7 to output mode
-  pinMode(echo_pin, INPUT);   // sets digital pin 6 to input mode
-}
-
-void mpu_init() {
-  byte status = mpu.begin();
-  Serial.print(F("MPU6050 status: "));
-  Serial.println(status);
-  while (status != 0) {}  // stop everything if could not connect to MPU6050
-
-  Serial.println(F("Calculating offsets, do not move MPU6050"));
-  delay(1000);
-  // mpu.upsideDownMounting = true; // uncomment this line if the MPU6050 is mounted upside-down
-  mpu.calcOffsets();  // gyro and accelero
-  Serial.println("Done!\n");
 }
 
 void loop() {
@@ -269,21 +183,37 @@ void writeUDP(int time) {
 
   // int s_light = analogRead(light_pin);
 
-  // -- MPU-6050 -- Gyroscope code
-  mpu.update();
-  float s_x = mpu.getAngleX();
-  float s_y = mpu.getAngleY();
-  float s_z = mpu.getAngleZ();
+  // IMU Read
+  float roll, pitch, heading;
+  float gx, gy, gz;
 
-// -- BEGIN HC-SR04 -- Rangefinder code (non-blocking via interrupt)
-serviceHCSR04();  // advance the ultrasonic state machine; never blocks
+  sensors_event_t accel, gyro, mag;
+  accelerometer->getEvent(&accel);
+  gyroscope->getEvent(&gyro);
+  magnetometer->getEvent(&mag);
 
-// Read the latest value and store it in your existing s_range variable
-float _cm = hcsr04_get_latest_cm();  // cm, or -1.0 if timeout/no-echo
-s_range = _cm;
+  cal.calibrate(mag);
+  cal.calibrate(accel);
+  cal.calibrate(gyro);
+  // Gyroscope needs to be converted from Rad/s to Degree/s
+  // the rest are not unit-important
+  gx = gyro.gyro.x * SENSORS_RADS_TO_DPS;
+  gy = gyro.gyro.y * SENSORS_RADS_TO_DPS;
+  gz = gyro.gyro.z * SENSORS_RADS_TO_DPS;
 
-// Keep two decimal places (only for valid readings)
-// -- END HC-SR04
+  // Update the SensorFusion filter
+  filter.update(gx, gy, gz, 
+                accel.acceleration.x, accel.acceleration.y, accel.acceleration.z, 
+                mag.magnetic.x, mag.magnetic.y, mag.magnetic.z);
+
+  roll = filter.getRoll();
+  pitch = filter.getPitch();
+  heading = filter.getYaw();             
+
+  if (vl53.dataReady()) {
+    s_range = vl53.distance();
+    vl53.clearInterrupt();
+  }
 
   // -- Seeed Grove -- Sound Sensor code
   long s_sound = 0;
@@ -294,9 +224,9 @@ s_range = _cm;
 
   // -- Send data via OSC message
   // ---- Round values just before send ----
-float s_x2 = round2f_keep(s_x);
-float s_y2 = round2f_keep(s_y);
-float s_z2 = round2f_keep(s_z);
+float s_x2 = round2f_keep(roll);
+float s_y2 = round2f_keep(pitch);
+float s_z2 = round2f_keep(heading);
 float s_r2 = round2f_keep(s_range);
 // ---- end rounding ----
 
