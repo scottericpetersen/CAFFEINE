@@ -15,9 +15,16 @@ CAFFEINE is a mixed hardware/software framework that enables real-time low-laten
 
 Below is a brief description of files found in the CAFFEINE repository
 
-- **client_files**: these are example files showing how to receive and use data from the pods. Currently, there are SuperCollider and Max/MSP examples.
-- **osc_programs**: this folder contains the OSC version of the pod and broker programs.
+- **v1**: this directory contains the first version of the CAFFEINE pod, which used an MPU6050, HC-SR04, a sound sensor, and a photoresistor
+	- **client_files**: these are example files showing how to receive and use data from the pods. Currently, there are SuperCollider and Max/MSP examples.
+	- **osc_programs**: this folder contains the OSC version of the pod and broker programs.
+	- **CAD**: contains CAD files for the enclosure
+	- **instructions**: contains instructions for building and setting up v1 of the CAFFEINE pod 
+- **v2**: this directory contains the new (in-progress) version of the CAFFEINE pod, which replaces the MPU6050 with an LSM6DSOX + LIS3MDL
+	- **client_files**: these are example files showing how to receive and use data from the pods. Currently, there are Max/MSP examples.
+	- **osc_programs**: this folder contains the OSC version of the pod and broker programs.
+	- **instructions**: contains instructions for building and setting up v2 of the CAFFEINE pod
 - **paper**: contains the CAFFEINE ICMC 2025 paper and test result files
 - **depricated**: contains depricated versions of the CAFFEINE software. We do not recommend using the versions in this file.
 - **utilities**: this folder contains the test suite of programs used to procure analysis data of data transmission rates for the CAFFEINE paper.
-- **CAD**: contains CAD files for the enclosure
+
